@@ -2,5 +2,7 @@
 __pycache__/
 *.py[cod]
 .env
+data/tantivy/
+
 uv.lock
 pyproject.toml
