@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import signal
+from contextlib import ExitStack
 
 from rstream import (
     Consumer,
@@ -14,11 +15,14 @@ from rstream import (
 )
 
 from lib.inverted_index import InvertedIndex
+from lib.corpus import normalize_message
+from lib.search import SearchIndex
+from lib.semantic_search import SemanticSearch
 
 logger = logging.getLogger(__name__)
 
 
-async def consume(index: InvertedIndex) -> None:
+async def consume(index: InvertedIndex | SearchIndex) -> None:
     stream = os.environ.get("RABBITMQ_STREAM_NAME", "frnkstn-messages")
     failure: Exception | None = None
 
@@ -32,11 +36,13 @@ async def consume(index: InvertedIndex) -> None:
         if failure is not None:
             return
         try:
-            document = json.loads(message.body)
-            index.add_document(document)
+            document = normalize_message(json.loads(message.body))
         except (ValueError, TypeError, UnicodeError):
             # Do not log message bodies: they may contain private conversations.
             logger.warning("Rejected invalid document at stream offset %s", context.offset)
+            return
+        try:
+            await asyncio.to_thread(index.add_document, document)
         except Exception as exc:
             failure = exc
             consumer.stop()
@@ -50,7 +56,7 @@ async def consume(index: InvertedIndex) -> None:
         on_close_handler=on_connection_closed,
     ) as consumer:
         await consumer.create_stream(stream, exists_ok=True)
-        # shortcut: index is in memory; add durable storage before stream retention prunes history.
+        # Replay repairs partial writes across the independent search backends.
         await consumer.subscribe(
             stream=stream,
             callback=on_message,
@@ -73,7 +79,12 @@ async def consume(index: InvertedIndex) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     try:
-        asyncio.run(consume(InvertedIndex()))
+        with ExitStack() as stack:
+            keyword = stack.enter_context(InvertedIndex(
+                os.environ.get("TANTIVY_INDEX_PATH", "data/tantivy")
+            ))
+            semantic = stack.enter_context(SemanticSearch())
+            asyncio.run(consume(SearchIndex(keyword, semantic)))
     except KeyboardInterrupt:
         pass
 
