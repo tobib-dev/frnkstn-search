@@ -2,17 +2,22 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from rstream import AMQPMessage, OffsetType, amqp_decoder
 
 from lib.inverted_index import InvertedIndex
+from lib.corpus import read_corpus
+
+VALID_MESSAGE = read_corpus(Path(__file__).resolve().parents[1] / "data/corpus/messages.jsonl")[0]
 from messaging.consumer import consume
 
 
 class ConsumerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.index = InvertedIndex()
+        self.addCleanup(self.index.close)
         self.consumer = AsyncMock()
         self.consumer.__aenter__.return_value = self.consumer
         self.consumer.stop = Mock()
@@ -39,10 +44,10 @@ class ConsumerTests(unittest.IsolatedAsyncioTestCase):
             await consume(self.index)
 
     async def test_ingestion_replay_and_configuration(self):
-        body = json.dumps({"id": "1", "content": "search me", "author_id": "author"}).encode()
+        body = json.dumps(dict(VALID_MESSAGE, content="search me")).encode()
         await self.run_consumer([body, body])
-        self.assertEqual(len(self.index.documents), 1)
-        self.assertEqual(self.index.search("search")[0]["author_id"], "author")
+        self.assertEqual(len(self.index.search("search")), 1)
+        self.assertEqual(self.index.search("search")[0]["author_id"], VALID_MESSAGE["author_id"])
         self.consumer.create_stream.assert_awaited_once_with("test-messages", exists_ok=True)
         subscription = self.consumer.subscribe.call_args.kwargs
         self.assertEqual(subscription["stream"], "test-messages")
@@ -53,18 +58,29 @@ class ConsumerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("messaging.consumer", level="WARNING") as logs:
             await self.run_consumer([
                 b"not JSON", b"[]", b"\xff", b'{"id":"1","content":false}',
-                b'{"id":"2","content":"valid"}',
+                json.dumps(dict(VALID_MESSAGE, content="valid")).encode(),
             ])
         self.assertEqual(len(logs.output), 4)
         self.assertTrue(all("42" in line for line in logs.output))
-        self.assertEqual(self.index.search("valid")[0]["id"], "2")
+        self.assertEqual(self.index.search("valid")[0]["id"], VALID_MESSAGE["id"])
+
+    async def test_missing_client_lookup_metadata_is_skipped(self):
+        with self.assertLogs("messaging.consumer", level="WARNING"):
+            await self.run_consumer([b'{"id":"legacy-id","content":"unfetchable"}'])
+        self.assertEqual(self.index.search("unfetchable"), [])
 
     async def test_unexpected_failure_stops_consumer_and_closes_connection(self):
         with patch.object(self.index, "add_document", side_effect=RuntimeError("index failed")):
             with self.assertRaisesRegex(RuntimeError, "index failed"):
-                await self.run_consumer([b'{"id":"1","content":"valid"}'])
+                await self.run_consumer([json.dumps(VALID_MESSAGE).encode()])
         self.consumer.stop.assert_called_once()
         self.consumer.__aexit__.assert_awaited_once()
+
+    async def test_backend_value_error_is_fatal(self):
+        with patch.object(self.index, "add_document", side_effect=ValueError("backend failure")):
+            with self.assertRaisesRegex(ValueError, "backend failure"):
+                await self.run_consumer([json.dumps(VALID_MESSAGE).encode()])
+        self.consumer.stop.assert_called_once()
 
     async def test_connection_loss_exits_with_error(self):
         with self.assertRaisesRegex(ConnectionError, "restart to replay"):
