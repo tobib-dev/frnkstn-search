@@ -1,71 +1,80 @@
-"""An in-memory inverted index with BM25 ranking."""
+"""Tantivy BM25 keyword index, optionally persisted on disk."""
 
-from collections import Counter
-from math import log1p
+import json
+from pathlib import Path
 
-from lib.search_utils import BM25_B, BM25_K1, DEFAULT_SEARCH_LIMIT, tokenize
+import tantivy
+
+from lib.search_utils import DEFAULT_SEARCH_LIMIT, tokenize, validate_document, validate_search
 
 
 class InvertedIndex:
-    def __init__(self) -> None:
-        self.documents: dict[str, dict] = {}
-        self.postings: dict[str, dict[str, int]] = {}
-        self.document_lengths: dict[str, int] = {}
-        self.total_terms = 0
+    def __init__(self, path: str | Path | None = None, *, read_only: bool = False) -> None:
+        builder = tantivy.SchemaBuilder()
+        builder.add_text_field("id", stored=True, tokenizer_name="raw")
+        builder.add_text_field("content", tokenizer_name="whitespace")
+        builder.add_bytes_field("document", stored=True)
+        schema = builder.build()
+        if read_only:
+            if path is None:
+                raise ValueError("a path is required for a read-only index")
+            self.index = tantivy.Index.open(str(path))
+            self.writer = None
+        else:
+            if path is not None:
+                Path(path).mkdir(parents=True, exist_ok=True)
+            self.index = tantivy.Index(schema, path=str(path) if path is not None else None)
+            self.writer = self.index.writer(heap_size=15_000_000, num_threads=1)
 
     def add_document(self, document: dict) -> None:
-        """Insert or replace a document; repeated deliveries are idempotent."""
-        if not isinstance(document, dict):
-            raise ValueError("document must be a JSON object")
-        document_id = document.get("id")
-        if not isinstance(document_id, str) or not document_id.strip():
-            raise ValueError("document id must be a nonempty string")
-        if not isinstance(document.get("content"), str):
-            raise ValueError("document content must be a string")
-
-        counts = Counter(tokenize(document["content"]))
-        self.remove_document(document_id)
-        self.documents[document_id] = document.copy()
-        length = sum(counts.values())
-        self.document_lengths[document_id] = length
-        self.total_terms += length
-        for term, frequency in counts.items():
-            self.postings.setdefault(term, {})[document_id] = frequency
+        """Commit an insert or replacement before returning."""
+        if self.writer is None:
+            raise RuntimeError("index is read-only")
+        validate_document(document)
+        payload = json.dumps(document, allow_nan=False)
+        indexed = tantivy.Document(
+            id=document["id"], content=" ".join(tokenize(document["content"]))
+        )
+        indexed.add_bytes("document", payload.encode("utf-8"))
+        self.writer.delete_documents_by_term("id", document["id"])
+        self.writer.add_document(indexed)
+        self.writer.commit()
+        self.index.reload()
 
     def remove_document(self, document_id: str) -> bool:
-        document = self.documents.pop(document_id, None)
-        if document is None:
-            return False
-        self.total_terms -= self.document_lengths.pop(document_id)
-        for term in set(tokenize(document["content"])):
-            posting = self.postings[term]
-            del posting[document_id]
-            if not posting:
-                del self.postings[term]
-        return True
+        if self.writer is None:
+            raise RuntimeError("index is read-only")
+        query = tantivy.Query.term_query(self.index.schema, "id", document_id)
+        exists = self.index.searcher().search(query, 1).count > 0
+        self.writer.delete_documents_by_term("id", document_id)
+        self.writer.commit()
+        self.index.reload()
+        return exists
 
     def search(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT) -> list[dict]:
-        """Return matching documents, metadata, and scores, highest score first."""
-        if not isinstance(query, str):
-            raise ValueError("query must be a string")
-        if type(limit) is not int or limit < 0:
-            raise ValueError("limit must be a nonnegative integer")
-        if not self.total_terms or limit == 0:
+        """Search literal normalized terms with OR semantics and BM25 ranking."""
+        validate_search(query, limit)
+        terms = sorted(set(tokenize(query)))
+        if not terms or limit == 0:
             return []
+        parsed = tantivy.Query.boolean_query([
+            (tantivy.Occur.Should, tantivy.Query.term_query(self.index.schema, "content", term))
+            for term in terms
+        ])
+        self.index.reload()
+        searcher = self.index.searcher()
+        return [
+            dict(json.loads(searcher.doc(address).get_first("document")), score=score)
+            for score, address in searcher.search(parsed, limit).hits
+        ]
 
-        count = len(self.documents)
-        average_length = self.total_terms / count
-        scores: dict[str, float] = {}
-        for term in set(tokenize(query)):
-            posting = self.postings.get(term, {})
-            idf = log1p((count - len(posting) + 0.5) / (len(posting) + 0.5))
-            for document_id, frequency in posting.items():
-                length = self.document_lengths[document_id]
-                denominator = frequency + BM25_K1 * (
-                    1 - BM25_B + BM25_B * length / average_length
-                )
-                scores[document_id] = scores.get(document_id, 0) + (
-                    idf * frequency * (BM25_K1 + 1) / denominator
-                )
-        ranked = sorted(scores, key=lambda document_id: (-scores[document_id], document_id))
-        return [dict(self.documents[key], score=scores[key]) for key in ranked[:limit]]
+    def close(self) -> None:
+        if self.writer is not None:
+            self.writer.wait_merging_threads()
+            self.writer = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
