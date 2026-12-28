@@ -4,7 +4,8 @@ import tempfile
 import tantivy
 import unittest
 
-from lib.chunking import ChunkConfig, Chunker, validate_chunks
+from lib.search_utils import ChunkConfig
+from lib.chunking import Chunker, validate_chunks
 from lib.inverted_index import InvertedIndex
 
 

@@ -8,12 +8,9 @@ import psycopg
 from pgvector.psycopg import register_vector
 from psycopg.types.json import Jsonb
 
-from lib.chunking import Chunk, ChunkConfig, Chunker, chunk_hit, collapse_hits, validate_chunks
-from lib.search_utils import DEFAULT_SEARCH_LIMIT, validate_document, validate_search
-
-MODEL_NAME = "BAAI/bge-small-en-v1.5"
-DIMENSIONS = 384
-
+from lib.chunking import Chunk, Chunker, chunk_hit, collapse_hits, validate_chunks
+from lib.timing import log_duration
+from lib.search_utils import DIMENSIONS, MODEL_NAME, ChunkConfig, DEFAULT_SEARCH_LIMIT, validate_document, validate_search
 
 class LocalEmbeddings:
     model_name = MODEL_NAME
@@ -103,6 +100,7 @@ class SemanticSearch:
             "DELETE FROM search_documents WHERE document_id = %s", (document_id,)
         ).rowcount > 0
 
+    @log_duration("semantic_search")
     def search(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT, *, include_chunks=False) -> list[dict]:
         validate_search(query, limit)
         if not query.strip() or limit == 0:

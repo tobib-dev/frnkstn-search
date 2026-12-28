@@ -2,7 +2,10 @@
 
 from math import isfinite
 
+from lib.timing import log_duration
 
+
+@log_duration("rank_fusion")
 def reciprocal_rank_fusion(rankings: dict[str, list[dict]], *, k: float = 60,
                            weights: dict[str, float] | None = None, limit: int = 10) -> list[dict]:
     if not isfinite(k) or k <= 0:

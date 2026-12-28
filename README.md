@@ -165,26 +165,52 @@ shape; pass `include_chunks=True` for chunk details.
 
 ### Spell correction and query rewriting
 
-The CLI and `SearchIndex.search()` prepare queries before retrieval:
+The CLI and `SearchIndex.search()` use one OpenRouter free-model request for
+spelling correction, keyword rewriting, semantic query rewriting, and expansion.
+Set `OPENROUTER_API_KEY` in `.env`. Non-secret settings are in
+`QueryEnhancementConfig` in `lib/search_utils.py`:
 
-- Spelling suggestions use Tantivy's persisted term dictionary (up to 10,000
-  frequent indexed terms). Unknown alphabetic words of 4–64 characters can be
-  corrected by one insertion, deletion, substitution, or adjacent transposition.
-  Known terms, equal-frequency ambiguous suggestions, quoted text, code
-  identifiers, IDs, paths, and URLs are preserved. Original lexical terms remain
-  alongside corrections, so suggestions do not remove exact lexical matches.
-- Query rewriting expands configured domain aliases from
-  `data/query_aliases.json`, such as `dm` to `direct message`. It uses local rules
-  and requires no external service. It does not resolve conversational context.
-- `--explain` returns the original/corrected queries, keyword and semantic query
-  forms, applied corrections/expansions, and results. Use
-  `--no-spell-correction` or `--no-rewrite` to disable either step. Spelling in
-  semantic-only CLI mode uses Tantivy when its index exists; otherwise it leaves
-  spelling unchanged. Raw backend `.search()` methods do no query rewriting.
+| Setting | Default |
+| --- | --- |
+| `model` | `openrouter/free` |
+| `timeout_seconds` | `45` |
+| `max_tokens` | `4096` |
 
-The typo example above corrects `rabbitqm` to `rabbitmq` after loading the sample
-corpus, and expands `dm`. Correction and alias expansion can affect intent;
-inspect the query plan or disable them for exact searches.
+The default [OpenRouter free router](https://openrouter.ai/docs/guides/routing/routers/free-router)
+selects an available free model supporting the requested structured JSON output.
+A specific model can be configured only with a `:free` model ID; paid models and
+paid fallback lists are not used. The resolved model is included in the query
+plan. Only the query and enhancement flags are sent to OpenRouter; messages,
+message metadata, and index vocabulary stay local.
+
+Responses are validated before retrieval. Original lexical terms are retained
+alongside model corrections and expansions. The model is instructed to preserve
+intent, negation, names, literals, identifiers, and dates. There is no manual
+spelling algorithm or alias dictionary. If the API key is missing, the provider
+fails, or the response is invalid, retrieval uses the original query and exposes
+`query.enhancement.status = "unavailable"` with a sanitized error. A successful
+response uses `status = "applied"`. This makes failures visible in comparisons.
+
+Use `--no-spell-correction` or `--no-rewrite` to disable either step. Disabling
+both, an empty query, or a zero result limit makes no enhancement request. Raw
+backend `.search()` methods do no query enhancement. `--explain` includes the
+original/corrected queries, keyword and semantic forms, expansions, corrections,
+and model/status metadata.
+
+### Search duration logging
+
+The CLI logs enhancement, keyword retrieval, semantic retrieval, RRF, and total
+search durations to stderr, in milliseconds using a monotonic clock. Failures
+also log duration and exception type. Timing logs omit query text, message
+content, API keys, and raw provider responses.
+
+CLI stdout is a JSON object containing `duration_ms` and `results`; `--explain`
+also includes `query`. Total duration covers enhancement and retrieval, including
+lazy embedding-model loading, but excludes argument parsing, database/index
+opening, and output serialization. The Python `SearchIndex.search()` API retains
+its list return by default; `explain=True` adds the timed response envelope.
+Direct backend calls retain their existing result shapes and emit timing logs.
+Configure application logging at INFO level to see those logs outside the CLI.
 
 Python usage:
 
@@ -209,7 +235,7 @@ available through Python; the stream contract currently represents upserts only.
 A deletion is not retained as a stream tombstone and replay can restore it.
 Search performs no permission filtering; an app-facing retrieval service must
 enforce access using the retained metadata. This setup does not include an HTTP
-API or LLM generation.
+API or answer generation.
 
 ## Checks
 
@@ -224,6 +250,6 @@ Integration tests use deterministic embeddings to check SQL cosine ranking,
 metadata, replacement, persistence, deletion, and model isolation without model
 downloads. Corpus tests also verify that both message types retain client lookup metadata
 after replay and retrieval. Tests needing Postgres are skipped without
-`TEST_DATABASE_URL`. Chunking, spelling, and RRF tests run without downloads;
+`TEST_DATABASE_URL`. Chunking, OpenRouter response-validation, timing, and RRF tests run without downloads;
 additional SQL integration tests cover shared boundaries, shrink/delete behavior,
 legacy-schema migration, and client lookup metadata after hybrid fusion.

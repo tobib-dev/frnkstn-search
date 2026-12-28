@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from uuid import uuid4
+from unittest.mock import Mock
 
 import numpy as np
 import psycopg
@@ -13,11 +14,13 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
-from lib.chunking import ChunkConfig, Chunker
+from lib.search_utils import DIMENSIONS, ChunkConfig
+from lib.chunking import Chunker
 from lib.corpus import client_fetch, normalize_message, read_corpus
 from lib.inverted_index import InvertedIndex
 from lib.search import SearchIndex
-from lib.semantic_search import DIMENSIONS, SemanticSearch
+from lib.query import QueryPlan, QueryProcessor
+from lib.semantic_search import SemanticSearch
 
 
 class TopicEmbeddings:
@@ -58,7 +61,12 @@ class SearchIntegrationTests(unittest.TestCase):
         first, second = normalize_message(first), normalize_message(second)
         with tempfile.TemporaryDirectory() as directory, InvertedIndex(directory) as keyword, \
                 SemanticSearch(self.url, embedder=TopicEmbeddings()) as semantic:
-            index = SearchIndex(keyword, semantic, chunker=chunker)
+            processor = Mock(spec=QueryProcessor)
+            processor.prepare.return_value = QueryPlan(
+                'mesages dm', 'messages dm', 'mesages dm messages direct', 'messages dm direct message',
+                {'mesages': 'messages'}, ['direct message'],
+            )
+            index = SearchIndex(keyword, semantic, chunker=chunker, processor=processor)
             for document in (first, second):
                 index.add_document(document)
                 index.add_document(document)

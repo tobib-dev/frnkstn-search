@@ -109,7 +109,8 @@ def main() -> None:
         print(f"Validated {len(documents)} messages")
         return
 
-    from lib.chunking import ChunkConfig, Chunker
+    from lib.chunking import Chunker
+    from lib.search_utils import ChunkConfig
     from lib.inverted_index import InvertedIndex
     from lib.search import SearchIndex
     from lib.semantic_search import SemanticSearch

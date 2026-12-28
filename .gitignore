@@ -6,3 +6,6 @@ data/tantivy/
 
 uv.lock
 pyproject.toml
+
+output.log
+output_update.log

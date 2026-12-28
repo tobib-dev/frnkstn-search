@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock
 
 from lib.fusion import reciprocal_rank_fusion
-from lib.query import QueryProcessor
+from lib.query import QueryPlan, QueryProcessor
 from lib.search import SearchIndex
 
 
@@ -34,13 +34,19 @@ class HybridTests(unittest.TestCase):
 
     def test_pipeline_uses_corrected_rewritten_queries_and_exposes_plan(self):
         keyword, semantic = Mock(), Mock()
-        keyword.vocabulary.return_value = {'message': 20}
         keyword.search.return_value = [hit('keyword-only'), hit('both')]
         semantic.search.return_value = [hit('both'), hit('semantic-only')]
-        index = SearchIndex(keyword, semantic, processor=QueryProcessor({'dm': 'direct message'}))
+        processor = Mock(spec=QueryProcessor)
+        processor.prepare.return_value = QueryPlan(
+            'mesage dm', 'message dm', 'mesage dm message direct', 'message dm direct message',
+            {'mesage': 'message'}, ['direct message'],
+        )
+        index = SearchIndex(keyword, semantic, processor=processor)
         response = index.search('mesage dm', limit=2, candidate_limit=7, explain=True)
         self.assertEqual(response['query']['corrections'], {'mesage': 'message'})
         self.assertEqual(response['results'][0]['id'], 'both')
+        self.assertGreaterEqual(response['duration_ms'], 0)
+        processor.prepare.assert_called_once_with('mesage dm', correct=True, rewrite=True)
         keyword.search.assert_called_once_with('mesage dm message direct', 7, include_chunks=True)
         semantic.search.assert_called_once_with('message dm direct message', 7, include_chunks=True)
         keyword.search.reset_mock()
@@ -49,12 +55,14 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(index.search('anything', limit=0), [])
         keyword.search.assert_not_called()
         semantic.search.assert_not_called()
+        processor.prepare.assert_called_with('anything', correct=False, rewrite=False)
 
     def test_keyword_only_pipeline_needs_no_model_or_postgres(self):
         keyword = Mock()
-        keyword.vocabulary.return_value = {}
         keyword.search.return_value = [hit('a')]
-        index = SearchIndex(keyword, None, processor=QueryProcessor({}))
+        processor = Mock(spec=QueryProcessor)
+        processor.prepare.return_value = QueryPlan('hello', 'hello', 'hello', 'hello', {}, [])
+        index = SearchIndex(keyword, None, processor=processor)
         self.assertEqual(index.search('hello', mode='keyword')[0]['id'], 'a')
         with self.assertRaises(RuntimeError):
             index.search('hello', mode='hybrid')

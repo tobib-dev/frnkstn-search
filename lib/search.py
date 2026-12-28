@@ -2,16 +2,17 @@
 
 import argparse
 import json
+import logging
 import os
 from contextlib import ExitStack
 from math import isfinite
-from pathlib import Path
 
 from lib.chunking import Chunker
 from lib.corpus import normalize_message
 from lib.fusion import reciprocal_rank_fusion
 from lib.inverted_index import InvertedIndex
 from lib.query import QueryProcessor
+from lib.timing import log_duration
 from lib.search_utils import DEFAULT_SEARCH_LIMIT, tokenize, validate_search
 from lib.semantic_search import SemanticSearch
 
@@ -42,9 +43,9 @@ class SearchIndex:
         return semantic_removed or keyword_removed
 
     def prepare_query(self, query: str, *, correct=True, rewrite=True):
-        vocabulary = self.keyword.vocabulary() if correct and self.keyword is not None else {}
-        return self.processor.prepare(query, vocabulary, correct=correct, rewrite=rewrite)
+        return self.processor.prepare(query, correct=correct, rewrite=rewrite)
 
+    @log_duration("search", include_in_result=True)
     def search(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT, *, mode="hybrid",
                candidate_limit: int = 50, rrf_k: float = 60, keyword_weight: float = 1,
                semantic_weight: float = 1, correct=True, rewrite=True, explain=False):
@@ -59,13 +60,15 @@ class SearchIndex:
             raise ValueError("retrieval weights must be finite and nonnegative")
         if mode == "hybrid" and keyword_weight + semantic_weight == 0:
             raise ValueError("at least one retrieval weight must be positive")
-        plan = self.prepare_query(query, correct=correct, rewrite=rewrite)
-        results = []
-        if limit > 0 and tokenize(query):
+        should_search = limit > 0 and bool(tokenize(query))
+        if should_search:
             if mode in ("keyword", "hybrid") and self.keyword is None:
                 raise RuntimeError("keyword backend is required")
             if mode in ("semantic", "hybrid") and self.semantic is None:
                 raise RuntimeError("semantic backend is required")
+        plan = self.prepare_query(query, correct=correct and should_search, rewrite=rewrite and should_search)
+        results = []
+        if should_search:
             depth = max(limit, candidate_limit) if mode == "hybrid" else limit
             keyword, semantic = [], []
             if mode in ("keyword", "hybrid") and (mode != "hybrid" or keyword_weight > 0):
@@ -83,6 +86,7 @@ class SearchIndex:
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="Search messages with correction, rewriting, and hybrid RRF")
     parser.add_argument("mode", choices=("keyword", "semantic", "hybrid"))
     parser.add_argument("query")
@@ -106,15 +110,17 @@ def main() -> None:
     with ExitStack() as stack:
         path = os.environ.get("TANTIVY_INDEX_PATH", "data/tantivy")
         keyword = semantic = None
-        if args.mode in ("keyword", "hybrid") or not args.no_spell_correction and Path(path, "meta.json").exists():
+        if args.mode in ("keyword", "hybrid"):
             keyword = stack.enter_context(InvertedIndex(path, read_only=True))
         if args.mode in ("semantic", "hybrid"):
             semantic = stack.enter_context(SemanticSearch())
         result = SearchIndex(keyword, semantic).search(
             args.query, args.limit, mode=args.mode, candidate_limit=args.candidate_limit,
             rrf_k=args.rrf_k, keyword_weight=args.keyword_weight, semantic_weight=args.semantic_weight,
-            correct=not args.no_spell_correction, rewrite=not args.no_rewrite, explain=args.explain,
+            correct=not args.no_spell_correction, rewrite=not args.no_rewrite, explain=True,
         )
+        if not args.explain:
+            result.pop("query", None)
         print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

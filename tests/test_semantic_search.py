@@ -6,13 +6,14 @@ from unittest.mock import Mock
 from uuid import uuid4
 from pathlib import Path
 
+from lib.search_utils import DIMENSIONS
 from lib.corpus import read_corpus
 
 import numpy as np
 
 from lib.inverted_index import InvertedIndex
 from lib.search import SearchIndex
-from lib.semantic_search import DIMENSIONS, SemanticSearch, checked_vector
+from lib.semantic_search import SemanticSearch, checked_vector
 
 
 class FakeEmbeddings:

@@ -5,10 +5,11 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
+from lib.search_utils import DIMENSIONS
 from lib.corpus import client_fetch, normalize_message, read_corpus
 from lib.inverted_index import InvertedIndex
 from lib.search import SearchIndex
-from lib.semantic_search import DIMENSIONS, SemanticSearch
+from lib.semantic_search import SemanticSearch
 
 CORPUS_PATH = Path(__file__).resolve().parents[1] / "data/corpus/messages.jsonl"
 

@@ -5,8 +5,9 @@ from pathlib import Path
 
 import tantivy
 
-from lib.chunking import Chunk, ChunkConfig, Chunker, chunk_hit, collapse_hits, validate_chunks
-from lib.search_utils import DEFAULT_SEARCH_LIMIT, tokenize, validate_document, validate_search
+from lib.chunking import Chunk, Chunker, chunk_hit, collapse_hits, validate_chunks
+from lib.timing import log_duration
+from lib.search_utils import ChunkConfig, DEFAULT_SEARCH_LIMIT, tokenize, validate_document, validate_search
 
 
 class InvertedIndex:
@@ -68,6 +69,7 @@ class InvertedIndex:
         self.index.reload()
         return dict(self.index.searcher().terms_with_prefix("content", "", limit=limit))
 
+    @log_duration("keyword_search")
     def search(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT, *, include_chunks=False) -> list[dict]:
         """Rank messages by their best chunk; literal OR terms, no query parser syntax."""
         validate_search(query, limit)
