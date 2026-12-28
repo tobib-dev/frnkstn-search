@@ -4,6 +4,11 @@ from unittest.mock import Mock
 from lib.fusion import reciprocal_rank_fusion
 from lib.query import QueryPlan, QueryProcessor
 from lib.search import SearchIndex
+from lib.search_utils import (
+    EnhancementMethod,
+    SearchMethod,
+    SearchOptions,
+)
 
 
 def hit(document_id, score=1):
@@ -35,27 +40,31 @@ class HybridTests(unittest.TestCase):
     def test_pipeline_uses_corrected_rewritten_queries_and_exposes_plan(self):
         keyword, semantic = Mock(), Mock()
         keyword.search.return_value = [hit('keyword-only'), hit('both')]
-        semantic.search.return_value = [hit('both'), hit('semantic-only')]
+        semantic.embed_query.return_value = 'query-vector'
+        semantic.search_by_vector.return_value = [hit('both'), hit('semantic-only')]
         processor = Mock(spec=QueryProcessor)
         processor.prepare.return_value = QueryPlan(
             'mesage dm', 'message dm', 'mesage dm message direct', 'message dm direct message',
             {'mesage': 'message'}, ['direct message'],
         )
         index = SearchIndex(keyword, semantic, processor=processor)
-        response = index.search('mesage dm', limit=2, candidate_limit=7, explain=True)
+        response = index.search('mesage dm', SearchOptions(limit=2, candidate_limit=7, explain=True))
         self.assertEqual(response['query']['corrections'], {'mesage': 'message'})
         self.assertEqual(response['results'][0]['id'], 'both')
         self.assertGreaterEqual(response['duration_ms'], 0)
-        processor.prepare.assert_called_once_with('mesage dm', correct=True, rewrite=True)
+        processor.prepare.assert_called_once_with('mesage dm', method=EnhancementMethod.OPENROUTER)
         keyword.search.assert_called_once_with('mesage dm message direct', 7, include_chunks=True)
-        semantic.search.assert_called_once_with('message dm direct message', 7, include_chunks=True)
+        semantic.embed_query.assert_called_once_with('message dm direct message')
+        semantic.search_by_vector.assert_called_once_with('query-vector', 7, include_chunks=True)
         keyword.search.reset_mock()
-        semantic.search.reset_mock()
-        self.assertEqual(index.search('', explain=True)['results'], [])
-        self.assertEqual(index.search('anything', limit=0), [])
+        semantic.search_by_vector.reset_mock()
+        semantic.embed_query.reset_mock()
+        self.assertEqual(index.search('', SearchOptions(explain=True))['results'], [])
+        self.assertEqual(index.search('anything', SearchOptions(limit=0)), [])
         keyword.search.assert_not_called()
-        semantic.search.assert_not_called()
-        processor.prepare.assert_called_with('anything', correct=False, rewrite=False)
+        semantic.search_by_vector.assert_not_called()
+        semantic.embed_query.assert_not_called()
+        processor.prepare.assert_called_with('anything', method=None)
 
     def test_keyword_only_pipeline_needs_no_model_or_postgres(self):
         keyword = Mock()
@@ -63,6 +72,6 @@ class HybridTests(unittest.TestCase):
         processor = Mock(spec=QueryProcessor)
         processor.prepare.return_value = QueryPlan('hello', 'hello', 'hello', 'hello', {}, [])
         index = SearchIndex(keyword, None, processor=processor)
-        self.assertEqual(index.search('hello', mode='keyword')[0]['id'], 'a')
+        self.assertEqual(index.search('hello', SearchOptions(method=SearchMethod.KEYWORD))[0]['id'], 'a')
         with self.assertRaises(RuntimeError):
-            index.search('hello', mode='hybrid')
+            index.search('hello', SearchOptions(method=SearchMethod.HYBRID))

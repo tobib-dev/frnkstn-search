@@ -3,6 +3,8 @@
 import os
 import tempfile
 import unittest
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 from unittest.mock import Mock
@@ -14,13 +16,20 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
-from lib.search_utils import DIMENSIONS, ChunkConfig
 from lib.chunking import Chunker
 from lib.corpus import client_fetch, normalize_message, read_corpus
 from lib.inverted_index import InvertedIndex
 from lib.search import SearchIndex
 from lib.query import QueryPlan, QueryProcessor
+from lib.phases import SearchPhases, SearchPhaseTimeout
 from lib.semantic_search import SemanticSearch
+from lib.search_utils import (
+    ChunkConfig,
+    DIMENSIONS,
+    SEARCH_PHASES,
+    SearchOptions,
+    SearchTimeoutConfig,
+)
 
 
 class TopicEmbeddings:
@@ -75,7 +84,7 @@ class SearchIntegrationTests(unittest.TestCase):
             ).fetchall()
             self.assertGreater(len(rows), 1)
             self.assertTrue(all(len(row[0]['text'].split()) <= 8 for row in rows))
-            response = index.search('mesages dm', limit=2, explain=True)
+            response = index.search('mesages dm', SearchOptions(limit=2, explain=True))
             self.assertEqual(response['query']['corrections'], {'mesages': 'messages'})
             self.assertEqual(response['query']['expansions'], ['direct message'])
             self.assertEqual({hit['id'] for hit in response['results']}, {first['id'], second['id']})
@@ -147,3 +156,36 @@ class SearchIntegrationTests(unittest.TestCase):
             semantic.connection.execute('SET enable_seqscan = off')
             results = semantic.search('cat', 2)
             self.assertEqual({hit['id'] for hit in results}, {'target-0', 'target-1'})
+
+
+    def test_retrieval_budget_cancels_sql_in_a_worker_thread_and_connection_recovers(self):
+        with SemanticSearch(self.url, embedder=TopicEmbeddings()) as semantic:
+            def slow_query():
+                phases = SearchPhases(SearchTimeoutConfig(retrieval_seconds=0.05))
+                with phases.phase("retrieval"):
+                    with semantic.connection.transaction():
+                        semantic._retrieval_execute("SELECT pg_sleep(%s)", (0.5,))
+            started = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with self.assertRaises(SearchPhaseTimeout) as caught:
+                    pool.submit(slow_query).result()
+            self.assertEqual(caught.exception.phase, "retrieval")
+            self.assertLess(time.perf_counter() - started, 0.4)
+            self.assertEqual(semantic.connection.execute("SELECT 1").fetchone()[0], 1)
+
+
+    def test_end_to_end_deadline_also_caps_native_sql_timeout(self):
+        with SemanticSearch(self.url, embedder=TopicEmbeddings()) as semantic:
+            config = SearchTimeoutConfig(end_to_end_seconds=0.05, **{
+                f"{phase}_seconds": None for phase in SEARCH_PHASES
+            })
+            def slow_query():
+                phases = SearchPhases(config)
+                with phases.search(), phases.phase("retrieval"):
+                    with semantic.connection.transaction():
+                        semantic._retrieval_execute("SELECT pg_sleep(%s)", (0.5,))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with self.assertRaises(SearchPhaseTimeout) as caught:
+                    pool.submit(slow_query).result()
+            self.assertEqual(caught.exception.phase, "end_to_end")
+            self.assertEqual(semantic.connection.execute("SELECT 1").fetchone()[0], 1)

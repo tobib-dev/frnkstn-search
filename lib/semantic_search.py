@@ -2,6 +2,7 @@
 
 import os
 from functools import cached_property
+from math import ceil
 
 import numpy as np
 import psycopg
@@ -10,7 +11,8 @@ from psycopg.types.json import Jsonb
 
 from lib.chunking import Chunk, Chunker, chunk_hit, collapse_hits, validate_chunks
 from lib.timing import log_duration
-from lib.search_utils import DIMENSIONS, MODEL_NAME, ChunkConfig, DEFAULT_SEARCH_LIMIT, validate_document, validate_search
+from lib.phases import SearchPhases, check_deadline, remaining_seconds, with_search_deadline
+from lib.search_utils import DIMENSIONS, MODEL_NAME, ChunkConfig, DEFAULT_SEARCH_LIMIT, SearchTimeoutConfig, validate_document, validate_search
 
 class LocalEmbeddings:
     model_name = MODEL_NAME
@@ -37,7 +39,8 @@ def checked_vector(vector):
 
 class SemanticSearch:
     def __init__(self, database_url: str | None = None, *, embedder=None,
-                 chunker: Chunker | None = None) -> None:
+                 chunker: Chunker | None = None, timeouts: SearchTimeoutConfig | None = None) -> None:
+        self.timeouts = timeouts or SearchTimeoutConfig()
         self.embedder = embedder if embedder is not None else LocalEmbeddings()
         self.chunker = chunker or Chunker(ChunkConfig(strategy="fixed"))
         self.connection = psycopg.connect(database_url or os.environ["DATABASE_URL"], autocommit=True)
@@ -100,21 +103,55 @@ class SemanticSearch:
             "DELETE FROM search_documents WHERE document_id = %s", (document_id,)
         ).rowcount > 0
 
+    @log_duration("query_embedding")
+    def embed_query(self, query: str):
+        check_deadline()
+        vector = checked_vector(self.embedder.query(query))
+        check_deadline()
+        return vector
+
+    def _retrieval_execute(self, query, parameters=()):
+        remaining = remaining_seconds()
+        if remaining is not None:
+            self.connection.execute(
+                "SELECT set_config('statement_timeout', %s, true)",
+                (str(max(1, ceil(remaining * 1000))),),
+            )
+        try:
+            result = self.connection.execute(query, parameters)
+        except psycopg.errors.QueryCanceled:
+            check_deadline()
+            raise
+        check_deadline()
+        return result
+
     @log_duration("semantic_search")
+    @with_search_deadline
     def search(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT, *, include_chunks=False) -> list[dict]:
         validate_search(query, limit)
         if not query.strip() or limit == 0:
             return []
-        vector = checked_vector(self.embedder.query(query))
+        phases = SearchPhases(self.timeouts)
+        with phases.phase("embedding"):
+            vector = self.embed_query(query)
+        with phases.phase("retrieval"):
+            return self.search_by_vector(vector, limit, include_chunks=include_chunks)
+
+    @log_duration("vector_retrieval")
+    def search_by_vector(self, vector, limit: int = DEFAULT_SEARCH_LIMIT, *, include_chunks=False) -> list[dict]:
+        validate_search("", limit)
+        if limit == 0:
+            return []
+        vector = checked_vector(vector)
         requested = max(limit * 4, 16)
         exact = False
         with self.connection.transaction():
             while True:
-                self.connection.execute(
+                self._retrieval_execute(
                     "SELECT set_config('hnsw.ef_search', %s, true)", (str(min(max(requested, 40), 1000)),)
                 )
                 order = "(embedding <=> %s) + 0" if exact else "embedding <=> %s"
-                rows = self.connection.execute(f"""
+                rows = self._retrieval_execute(f"""
                     SELECT document, chunk, 1 - (embedding <=> %s) AS score
                     FROM search_documents WHERE model = %s
                     ORDER BY {order} LIMIT %s
@@ -126,7 +163,7 @@ class SemanticSearch:
                 if len(rows) < requested:
                     if exact:
                         return results
-                    available = self.connection.execute(
+                    available = self._retrieval_execute(
                         "SELECT count(DISTINCT document_id) FROM search_documents WHERE model = %s",
                         (self.embedder.model_name,),
                     ).fetchone()[0]

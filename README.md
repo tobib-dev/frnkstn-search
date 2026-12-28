@@ -163,6 +163,149 @@ RRF score, not a probability or cosine similarity. Results include
 best chunk. Direct backend `.search()` preserves its earlier document-plus-score
 shape; pass `include_chunks=True` for chunk details.
 
+### Python method selection
+
+Search methods and their options are declared in `lib/search_utils.py`. The public
+API uses one optional options argument instead of separate retrieval, enhancement,
+reranking, and fusion keyword arguments:
+
+```python
+from lib.search_utils import (
+    BatchSearchOptions, EnhancementMethod, RerankMethod, SearchMethod, SearchOptions,
+)
+
+options = SearchOptions(
+    method=SearchMethod.HYBRID,
+    enhancement=EnhancementMethod.OPENROUTER,
+    rerank=RerankMethod.CROSS_ENCODER,
+    limit=10,
+    explain=True,
+)
+result = index.search("db", options)
+batch = index.search_batch(["db", "message delivery"], BatchSearchOptions(options, batch_size=8))
+```
+
+| Option | Methods |
+| --- | --- |
+| `method` | `SearchMethod.KEYWORD`, `SEMANTIC`, or `HYBRID` |
+| `enhancement` | `None`, `EnhancementMethod.OPENROUTER` (both features), `SPELL_CORRECTION`, or `QUERY_REWRITE` |
+| `rerank` | `None` or `RerankMethod.CROSS_ENCODER` |
+
+`None` disables the optional enhancement or reranking step. All enhancement
+methods use the configured OpenRouter free model. `SearchOptions()` preserves
+the defaults: hybrid retrieval, both enhancement features, and no reranking.
+Limits and candidate depth live in `SearchOptions`; RRF parameters live in its
+`fusion=RRFOptions(...)` field. These frozen options are validated at construction;
+use `dataclasses.replace` to derive another configuration.
+
+`QueryProcessor.prepare(query, method=...)` uses the same enhancement selector.
+`run_evaluation(index, cases, options=None)` accepts `EvaluationOptions`, which
+groups search options, evaluation cutoffs, and batch size; its default disables
+enhancement. Batch search always returns timed query envelopes. Single search
+returns a list unless `SearchOptions.explain=True`.
+
+The existing CLI flags remain available. Explicit method selectors can also be
+used: `--enhancement-method none|openrouter|spell_correction|query_rewrite` and
+`--rerank-method none|cross_encoder`. Use either these selectors or the equivalent
+legacy flags for each feature. Python callers should migrate old per-call keyword
+arguments to the options classes.
+
+### Search-cycle timeouts
+
+`SearchTimeoutConfig` in `lib/search_utils.py` sets a **45-second end-to-end
+search deadline** alongside the individual stage budgets. Each stage starts a
+fresh stage allowance, capped by the remaining end-to-end budget. The total
+budget covers the full `search()` or `search_batch()` call, including query
+enhancement, embedding, retrieval, fusion, reranking, and waits within a batch.
+Nested searches in a batch share its deadline instead of restarting it.
+
+| Setting | Default | Covers |
+| --- | --- | --- |
+| `end_to_end_seconds` | `45` | Entire search or batch call |
+| `llm_generation_seconds` | `20` | OpenRouter query enhancement, including response validation |
+| `embedding_seconds` | `5` | Query vector generation and lazy embedding-model loading |
+| `retrieval_seconds` | `5` | Keyword and vector retrieval together, deduplication, and exact fallback |
+| `fusion_seconds` | `1` | RRF ranking fusion |
+| `reranking_seconds` | `14` | Candidate preparation, cross-encoder loading, and inference |
+
+The default stage allocations add up to exactly **45 seconds**. Configuration
+rejects finite stage allocations whose sum exceeds the end-to-end timeout. The
+overall deadline also bounds batch waits, repeated queries, and pipeline overhead.
+
+Set a field to `None` to disable that budget (the overall deadline still applies),
+or pass a custom
+`SearchTimeoutConfig` as `SearchIndex(..., timeouts=config)`. Standalone
+`SemanticSearch.search()` also separates embedding and retrieval; its constructor
+accepts the same timeout configuration. Ingestion is unaffected. The current LLM
+stage generates query enhancements; the project does not generate answers.
+
+A generation-stage timeout preserves the original query and records
+`query.enhancement.status = "timed_out"` only while the total budget remains.
+Expiration of the end-to-end deadline raises `SearchPhaseTimeout` with
+`phase = "end_to_end"`; it never falls back into additional retrieval work.
+Embedding, retrieval, fusion, or
+reranking timeouts raise `SearchPhaseTimeout`, including its phase, budget, and
+elapsed duration. The CLI exits nonzero with a structured error. Required-stage
+timeouts do not return incomplete or falsely reranked results.
+
+Timed response envelopes include `end_to_end_timeout_seconds` and a `phases`
+array with each executed stage's budget, duration, and status. Batch queries receive independent search-stage
+budgets; each shared reranking group gets a fresh reranking budget and records
+`scope = "batch"` on its phase event.
+
+Deadline checks run around backend operations and between inference results.
+On POSIX main-thread searches, interval timers also interrupt blocking Python/IO
+work, while preserving existing active timers. On worker threads or platforms
+without those timers, checks are cooperative. Native model calls and Tantivy
+searches cannot be forcibly interrupted mid-call and can exceed their budget
+until control returns to Python. PostgreSQL queries use the remaining retrieval
+budget as `statement_timeout`, so SQL is cancelled server-side even in worker
+threads. HTTP waits are capped by the remaining generation budget in addition
+to the transport inactivity limits below. Model loading and cleanup can affect
+when a timeout is delivered.
+
+### Cross-encoder reranking and batch search
+
+Use `--rerank` to rerank the candidate pool before applying `--limit`:
+
+```sh
+uv run --env-file .env python -m lib.search hybrid 'database storage' --rerank --explain
+uv run --env-file .env python -m lib.search hybrid --batch-file data/eval/queries.jsonl --rerank --batch-size 8 --explain
+```
+
+The local cross-encoder is `Xenova/ms-marco-MiniLM-L-6-v2`, loaded lazily through
+FastEmbed. Its first use downloads the model into `FASTEMBED_CACHE_PATH`.
+`RerankConfig` in `lib/search_utils.py` controls the model, inference batch size
+(default 32), maximum passages per message (3), and passage sizes (160 words with
+32-word overlap). Configuration and shared constants are imported from that
+module. Reranking is enabled explicitly so existing searches retain their scores
+and startup behavior.
+
+`--candidate-limit` controls how many messages are considered (default 50,
+increased to at least the final limit). For hybrid search this pool is ordered
+by RRF first; keyword and semantic modes use their respective scores. The
+cross-encoder scores query/passage pairs from the best matched chunks, using
+bounded source windows when no chunk evidence is available. A message's best
+passage score determines its final order. Original message content, client lookup
+identifiers, and retrieval evidence remain in the result. Final `score` and
+`rerank_score` are raw cross-encoder logits, not probabilities. `retrieval_score`
+retains the earlier score, and hybrid results also expose `rrf_score`.
+
+A batch file is JSONL containing query strings or objects with `id` and `query`.
+IDs must be unique; omitted IDs use the line number. `SearchIndex.search_batch()`
+returns timed query envelopes in input order, including empty results and
+repeated queries. Retrieval reuses the backend/model instances; cross-encoder
+pairs from multiple queries are combined into inference batches. `--batch-size`
+controls how many queries are grouped, independently of the model's inference
+batch size. A reranking failure is surfaced rather than returning unmarked
+retrieval-only results.
+
+The batch response's `duration_ms` is total elapsed time. Each query has its own
+`duration_ms`; with reranking this includes waiting for later queries in its
+group before the shared inference completes. `retrieval_duration_ms` isolates
+retrieval, and `rerank_batch_duration_ms` reports that group's shared inference
+cost. Empty queries and zero limits do not load the reranker.
+
 ### Spell correction and query rewriting
 
 The CLI and `SearchIndex.search()` use one OpenRouter free-model request for
@@ -173,8 +316,18 @@ Set `OPENROUTER_API_KEY` in `.env`. Non-secret settings are in
 | Setting | Default |
 | --- | --- |
 | `model` | `openrouter/free` |
-| `timeout_seconds` | `45` |
+| `connect_timeout_seconds` | `10` |
+| `read_timeout_seconds` | `45` |
+| `write_timeout_seconds` | `10` |
+| `pool_timeout_seconds` | `5` |
 | `max_tokens` | `4096` |
+
+These additional transport-level safeguards are independent HTTPX inactivity budgets: connection establishment,
+waiting for the next response bytes, writing request bytes, and waiting for a
+pooled connection. The search-cycle generation budget above is the overall allowance for this
+stage. A response may outlast a single read-inactivity interval while data keeps
+arriving, but it must still respect the generation-stage budget. Transport
+timeout failures identify the IO phase in the enhancement status.
 
 The default [OpenRouter free router](https://openrouter.ai/docs/guides/routing/routers/free-router)
 selects an available free model supporting the requested structured JSON output.
@@ -199,8 +352,8 @@ and model/status metadata.
 
 ### Search duration logging
 
-The CLI logs enhancement, keyword retrieval, semantic retrieval, RRF, and total
-search durations to stderr, in milliseconds using a monotonic clock. Failures
+The CLI logs enhancement, keyword retrieval, semantic retrieval, RRF,
+cross-encoder reranking, batch, and total search durations to stderr, in milliseconds using a monotonic clock. Failures
 also log duration and exception type. Timing logs omit query text, message
 content, API keys, and raw provider responses.
 
@@ -208,7 +361,7 @@ CLI stdout is a JSON object containing `duration_ms` and `results`; `--explain`
 also includes `query`. Total duration covers enhancement and retrieval, including
 lazy embedding-model loading, but excludes argument parsing, database/index
 opening, and output serialization. The Python `SearchIndex.search()` API retains
-its list return by default; `explain=True` adds the timed response envelope.
+its list return by default; `SearchOptions(explain=True)` adds the timed response envelope.
 Direct backend calls retain their existing result shapes and emit timing logs.
 Configure application logging at INFO level to see those logs outside the CLI.
 
@@ -218,6 +371,7 @@ Python usage:
 from lib.inverted_index import InvertedIndex
 from lib.semantic_search import SemanticSearch
 from lib.search import SearchIndex
+from lib.search_utils import SearchOptions
 from lib.corpus import client_fetch, read_corpus
 
 with InvertedIndex("data/tantivy") as keyword, SemanticSearch() as semantic:
@@ -226,7 +380,7 @@ with InvertedIndex("data/tantivy") as keyword, SemanticSearch() as semantic:
     index.add_document(document)
     hit = keyword.search("rabbitmq")[0]
     print(client_fetch(hit))  # Authenticated client uses this RPC and request.
-    print(index.search("message delivery", mode="hybrid", explain=True))
+    print(index.search("message delivery", SearchOptions(explain=True)))
     index.remove_document(document["id"])
 ```
 
@@ -236,6 +390,42 @@ A deletion is not retained as a stream tombstone and replay can restore it.
 Search performs no permission filtering; an app-facing retrieval service must
 enforce access using the retained metadata. This setup does not include an HTTP
 API or answer generation.
+
+## Result evaluation
+
+`data/eval/queries.jsonl` supplies 12 development queries with graded judgments
+against the synthetic message corpus. Each line contains `id`, `query`, and a
+`relevance` mapping from original scoped message IDs to grades: 3 highly relevant,
+2 relevant, 1 marginal, and 0 irrelevant. Unjudged results receive no relevance
+credit. Add your own labeled queries to evaluate actual messages; this small
+synthetic set is a development check rather than a production quality benchmark.
+
+```sh
+# Index the synthetic corpus first if it is not present in these indexes.
+uv run --env-file .env python -m lib.corpus data/corpus/messages.jsonl
+# Compare hybrid retrieval with and without reranking:
+uv run --env-file .env python -m lib.evaluation --compare --cutoffs 1 3 5 10
+# Enable OpenRouter enhancement when evaluating that part of the pipeline:
+uv run --env-file .env python -m lib.evaluation --rerank --enhance
+# Evaluate saved batch search JSON without connecting to either index:
+uv run python -m lib.evaluation --results-file /path/to/batch-results.json
+```
+
+Use `--queries` for another labeled dataset and `--output` to save a JSON report.
+Evaluation uses batch search and disables enhancement by default for reproducible
+retrieval comparisons without API calls. `--enhance` enables it and the report
+counts successful, disabled, and unavailable enhancement outcomes.
+
+Reports include per-query and averaged precision, recall, MRR, MAP, and nDCG at
+each cutoff (defaults 1, 3, 5, 10), plus mean/p50/p95 latency and retrieved message
+IDs. Precision divides relevant hits by the requested cutoff, even with fewer
+results. Recall divides by the count of positively judged messages. AP@k sums
+precision at relevant ranks and divides by `min(k, relevant_count)`; MAP averages
+that value over queries. nDCG uses graded gains `2**grade - 1` with log2 rank
+discounts. Duplicate IDs consume their rank positions but receive credit once.
+Queries with no positively judged messages score zero. `--compare` adds metric
+deltas between baseline and reranked runs. Model loading, caches, and batching
+can affect measured latency, especially on the first run.
 
 ## Checks
 

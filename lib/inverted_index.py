@@ -7,6 +7,7 @@ import tantivy
 
 from lib.chunking import Chunk, Chunker, chunk_hit, collapse_hits, validate_chunks
 from lib.timing import log_duration
+from lib.phases import check_deadline
 from lib.search_utils import ChunkConfig, DEFAULT_SEARCH_LIMIT, tokenize, validate_document, validate_search
 
 
@@ -84,7 +85,9 @@ class InvertedIndex:
         searcher = self.index.searcher()
         requested = max(limit * 4, 16)
         while True:
+            check_deadline()
             matches = searcher.search(parsed, requested)
+            check_deadline()
             hits = []
             for score, address in matches.hits:
                 payload = json.loads(searcher.doc(address).get_first("document"))

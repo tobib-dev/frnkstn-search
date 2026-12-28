@@ -4,12 +4,15 @@ import json
 import logging
 import os
 from dataclasses import asdict, dataclass, field
-from http.client import HTTPException
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
-from lib.search_utils import API_URL, QUERY_SCHEMA, SYSTEM_PROMPT, QueryEnhancementConfig, tokenize
+import httpx
+
+from lib.search_utils import (
+    API_URL, MAX_ENHANCEMENT_RESPONSE_BYTES, QUERY_SCHEMA, SYSTEM_PROMPT,
+    EnhancementMethod, QueryEnhancementConfig, tokenize,
+)
 from lib.timing import log_duration
+from lib.phases import remaining_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +46,9 @@ class QueryProcessor:
                  api_key: str | None = None, transport=None):
         self.config = config or QueryEnhancementConfig()
         self.api_key = (api_key if api_key is not None else os.environ.get("OPENROUTER_API_KEY", "")).strip()
-        self.transport = transport or urlopen
+        self.transport = transport
 
-    def _request(self, query: str, *, correct: bool, rewrite: bool) -> tuple[dict, str]:
+    def _request(self, query: str, method: EnhancementMethod) -> tuple[dict, str]:
         if not self.api_key.strip():
             raise QueryEnhancementError("OPENROUTER_API_KEY is not configured")
         payload = {
@@ -53,7 +56,7 @@ class QueryProcessor:
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps({
-                    "query": query, "spell_correction": correct, "rewrite": rewrite,
+                    "query": query, "spell_correction": method.corrects_spelling, "rewrite": method.rewrites_query,
                 })},
             ],
             "response_format": {"type": "json_schema", "json_schema": {
@@ -64,20 +67,40 @@ class QueryProcessor:
             "reasoning": {"effort": "none", "exclude": True},
             "max_tokens": self.config.max_tokens,
         }
-        request = Request(
-            API_URL, data=json.dumps(payload).encode("utf-8"), method="POST",
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+        remaining = remaining_seconds()
+        def io_budget(seconds):
+            return min(seconds, remaining) if remaining is not None else seconds
+
+        timeout = httpx.Timeout(
+            connect=io_budget(self.config.connect_timeout_seconds),
+            read=io_budget(self.config.read_timeout_seconds),
+            write=io_budget(self.config.write_timeout_seconds),
+            pool=io_budget(self.config.pool_timeout_seconds),
         )
         try:
-            with self.transport(request, timeout=self.config.timeout_seconds) as response:
-                body = response.read(1_000_001)
-            if len(body) > 1_000_000:
-                raise QueryEnhancementError("OpenRouter response exceeded the size limit")
+            # Each phase has its own inactivity budget, not a total deadline.
+            with httpx.Client(timeout=timeout, transport=self.transport) as client:
+                with client.stream(
+                    "POST", API_URL, json=payload,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                ) as response:
+                    response.raise_for_status()
+                    body = bytearray()
+                    for chunk in response.iter_bytes():
+                        remaining_seconds()
+                        if len(body) + len(chunk) > MAX_ENHANCEMENT_RESPONSE_BYTES:
+                            raise QueryEnhancementError("OpenRouter response exceeded the size limit")
+                        body.extend(chunk)
             envelope = json.loads(body)
-        except HTTPError as exc:
-            raise QueryEnhancementError(f"OpenRouter returned HTTP {exc.code}") from None
-        except (URLError, TimeoutError, OSError, HTTPException):
-            raise QueryEnhancementError("OpenRouter request failed or timed out") from None
+        except httpx.TimeoutException as exc:
+            phase = type(exc).__name__.removesuffix("Timeout").lower()
+            if phase not in ("connect", "read", "write", "pool"):
+                phase = "request"
+            raise QueryEnhancementError(f"OpenRouter {phase} phase timed out") from None
+        except httpx.HTTPStatusError as exc:
+            raise QueryEnhancementError(f"OpenRouter returned HTTP {exc.response.status_code}") from None
+        except httpx.RequestError:
+            raise QueryEnhancementError("OpenRouter request failed") from None
         except (ValueError, UnicodeError):
             raise QueryEnhancementError("OpenRouter returned invalid JSON") from None
         try:
@@ -99,7 +122,7 @@ class QueryProcessor:
         except (KeyError, IndexError, TypeError, ValueError):
             raise QueryEnhancementError("OpenRouter returned an invalid query response") from None
 
-    def _plan(self, query: str, result: dict, model: str, *, correct: bool, rewrite: bool) -> QueryPlan:
+    def _plan(self, query: str, result: dict, model: str, method: EnhancementMethod) -> QueryPlan:
         if set(result) != set(QUERY_SCHEMA["required"]):
             raise QueryEnhancementError("OpenRouter returned unexpected query fields")
         corrected = _required_text(result["corrected"])
@@ -119,26 +142,27 @@ class QueryProcessor:
             if original not in query or replacement not in corrected:
                 raise QueryEnhancementError("OpenRouter returned inconsistent spelling corrections")
             corrections[original] = replacement
-        if not correct:
+        if not method.corrects_spelling:
             corrected, corrections = query, {}
-        if not rewrite:
+        if not method.rewrites_query:
             keyword, semantic, expansions = corrected, corrected, []
         # Preserve the original lexical interpretation alongside model suggestions.
         keyword = " ".join(dict.fromkeys(tokenize(" ".join([query, corrected, keyword, *expansions]))))
         return QueryPlan(query, corrected, keyword, semantic, corrections, expansions, {
             "provider": "openrouter", "requested_model": self.config.model,
-            "model": model, "status": "applied",
+            "model": model, "method": method.value, "status": "applied",
         })
 
     @log_duration("query_enhancement")
-    def prepare(self, query: str, *, correct=True, rewrite=True) -> QueryPlan:
+    def prepare(self, query: str, method: EnhancementMethod | None = EnhancementMethod.OPENROUTER) -> QueryPlan:
         if not isinstance(query, str):
             raise ValueError("query must be a string")
-        if not query.strip() or not correct and not rewrite:
+        method = EnhancementMethod.optional(method)
+        if not query.strip() or method is None:
             return QueryPlan(query, query, " ".join(tokenize(query)), query, {}, [], {"status": "disabled"})
         try:
-            result, model = self._request(query, correct=correct, rewrite=rewrite)
-            return self._plan(query, result, model, correct=correct, rewrite=rewrite)
+            result, model = self._request(query, method)
+            return self._plan(query, result, model, method)
         except QueryEnhancementError as exc:
             # Availability failures preserve the user's query, not manual rules.
             logger.warning("query_enhancement unavailable: %s; using the original query", exc)
