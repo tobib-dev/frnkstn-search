@@ -30,7 +30,11 @@ must agree with the derived key. UUIDs are normalized to lowercase canonical for
 Other JSON metadata is retained, including DM `read`, channel `edited`,
 `author_username`, and `tagged_users` when provided by the publisher. Both
 Tantivy's stored document and pgvector's JSONB document retain the complete
-record; search adds a `score`. Only `content` is indexed or embedded.
+record with each chunk. Only chunk text is indexed or embedded. Search returns
+one result per original message, with full `content` and `score`. The CLI also
+returns `matched_chunk` (text, index, character offsets); hybrid results include
+per-backend rank/score/chunk evidence in `retrieval`. Client fetch identifiers
+always refer to the original message, never to an internal chunk key.
 
 ## Fetch a hit in the client
 

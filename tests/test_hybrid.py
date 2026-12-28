@@ -1,0 +1,60 @@
+import unittest
+from unittest.mock import Mock
+
+from lib.fusion import reciprocal_rank_fusion
+from lib.query import QueryProcessor
+from lib.search import SearchIndex
+
+
+def hit(document_id, score=1):
+    return {'id': document_id, 'content': document_id, 'score': score}
+
+
+class HybridTests(unittest.TestCase):
+    def test_rrf_formula_duplicates_and_deterministic_ties(self):
+        rankings = {'keyword': [hit('a', 900), hit('b'), hit('b'), hit('c')],
+                    'semantic': [hit('b', 0.1), hit('a', 0.01), hit('d')]}
+        result = reciprocal_rank_fusion(rankings, k=60)
+        self.assertEqual([item['id'] for item in result], ['a', 'b', 'c', 'd'])
+        self.assertAlmostEqual(result[0]['score'], 1 / 61 + 1 / 62)
+        self.assertAlmostEqual(result[2]['score'], 1 / 63)
+        self.assertEqual(result[1]['retrieval']['keyword']['rank'], 2)
+        self.assertEqual(rankings['keyword'][0]['score'], 900)
+
+    def test_weights_limits_and_missing_backend_hits(self):
+        result = reciprocal_rank_fusion({'keyword': [hit('a')], 'semantic': [hit('b')]},
+                                        weights={'keyword': 0, 'semantic': 2}, limit=1)
+        self.assertEqual(result[0]['id'], 'b')
+        self.assertAlmostEqual(result[0]['score'], 2 / 61)
+        self.assertEqual(reciprocal_rank_fusion({'keyword': [], 'semantic': [hit('b')]})[0]['id'], 'b')
+        for kwargs in ({'k': 0}, {'k': float('nan')}, {'limit': -1},
+                       {'weights': {'keyword': 0, 'semantic': 0}}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                reciprocal_rank_fusion({'keyword': [], 'semantic': []}, **kwargs)
+
+    def test_pipeline_uses_corrected_rewritten_queries_and_exposes_plan(self):
+        keyword, semantic = Mock(), Mock()
+        keyword.vocabulary.return_value = {'message': 20}
+        keyword.search.return_value = [hit('keyword-only'), hit('both')]
+        semantic.search.return_value = [hit('both'), hit('semantic-only')]
+        index = SearchIndex(keyword, semantic, processor=QueryProcessor({'dm': 'direct message'}))
+        response = index.search('mesage dm', limit=2, candidate_limit=7, explain=True)
+        self.assertEqual(response['query']['corrections'], {'mesage': 'message'})
+        self.assertEqual(response['results'][0]['id'], 'both')
+        keyword.search.assert_called_once_with('mesage dm message direct', 7, include_chunks=True)
+        semantic.search.assert_called_once_with('message dm direct message', 7, include_chunks=True)
+        keyword.search.reset_mock()
+        semantic.search.reset_mock()
+        self.assertEqual(index.search('', explain=True)['results'], [])
+        self.assertEqual(index.search('anything', limit=0), [])
+        keyword.search.assert_not_called()
+        semantic.search.assert_not_called()
+
+    def test_keyword_only_pipeline_needs_no_model_or_postgres(self):
+        keyword = Mock()
+        keyword.vocabulary.return_value = {}
+        keyword.search.return_value = [hit('a')]
+        index = SearchIndex(keyword, None, processor=QueryProcessor({}))
+        self.assertEqual(index.search('hello', mode='keyword')[0]['id'], 'a')
+        with self.assertRaises(RuntimeError):
+            index.search('hello', mode='hybrid')

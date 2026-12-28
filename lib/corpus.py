@@ -109,12 +109,16 @@ def main() -> None:
         print(f"Validated {len(documents)} messages")
         return
 
+    from lib.chunking import ChunkConfig, Chunker
     from lib.inverted_index import InvertedIndex
     from lib.search import SearchIndex
     from lib.semantic_search import SemanticSearch
 
     with ExitStack() as stack:
-        keyword = stack.enter_context(InvertedIndex(os.environ.get("TANTIVY_INDEX_PATH", "data/tantivy")))
+        keyword = stack.enter_context(InvertedIndex(
+            os.environ.get("TANTIVY_INDEX_PATH", "data/tantivy"),
+            chunker=Chunker(ChunkConfig(strategy="fixed")),
+        ))
         index = keyword
         if not args.keyword_only:
             index = SearchIndex(keyword, stack.enter_context(SemanticSearch()))

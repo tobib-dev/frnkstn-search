@@ -1,4 +1,4 @@
-"""Local FastEmbed embeddings stored and searched in pgvector."""
+"""Local FastEmbed chunk embeddings stored and searched in pgvector."""
 
 import os
 from functools import cached_property
@@ -8,6 +8,7 @@ import psycopg
 from pgvector.psycopg import register_vector
 from psycopg.types.json import Jsonb
 
+from lib.chunking import Chunk, ChunkConfig, Chunker, chunk_hit, collapse_hits, validate_chunks
 from lib.search_utils import DEFAULT_SEARCH_LIMIT, validate_document, validate_search
 
 MODEL_NAME = "BAAI/bge-small-en-v1.5"
@@ -38,56 +39,106 @@ def checked_vector(vector):
 
 
 class SemanticSearch:
-    def __init__(self, database_url: str | None = None, *, embedder=None) -> None:
+    def __init__(self, database_url: str | None = None, *, embedder=None,
+                 chunker: Chunker | None = None) -> None:
         self.embedder = embedder if embedder is not None else LocalEmbeddings()
-        self.connection = psycopg.connect(
-            database_url or os.environ["DATABASE_URL"], autocommit=True
-        )
+        self.chunker = chunker or Chunker(ChunkConfig(strategy="fixed"))
+        self.connection = psycopg.connect(database_url or os.environ["DATABASE_URL"], autocommit=True)
         try:
             self.connection.execute("CREATE EXTENSION IF NOT EXISTS vector")
             register_vector(self.connection)
-            self.connection.execute(f"""
-                CREATE TABLE IF NOT EXISTS search_documents (
-                    id text PRIMARY KEY,
-                    document jsonb NOT NULL,
-                    embedding vector({DIMENSIONS}) NOT NULL,
-                    model text NOT NULL
-                )
-            """)
-            self.connection.execute("""
-                CREATE INDEX IF NOT EXISTS search_documents_embedding_hnsw
-                ON search_documents USING hnsw (embedding vector_cosine_ops)
-            """)
+            with self.connection.transaction():
+                self.connection.execute(f"""
+                    CREATE TABLE IF NOT EXISTS search_documents (
+                        id text PRIMARY KEY,
+                        document_id text NOT NULL,
+                        document jsonb NOT NULL,
+                        chunk jsonb NOT NULL,
+                        embedding vector({DIMENSIONS}) NOT NULL,
+                        model text NOT NULL
+                    )
+                """)
+                # Upgrade legacy whole-message rows without dropping their vectors.
+                self.connection.execute("ALTER TABLE search_documents ADD COLUMN IF NOT EXISTS document_id text")
+                self.connection.execute("ALTER TABLE search_documents ADD COLUMN IF NOT EXISTS chunk jsonb")
+                self.connection.execute("""
+                    UPDATE search_documents SET document_id = id, chunk = jsonb_build_object(
+                        'index', 0, 'start', 0, 'end', length(document->>'content'),
+                        'text', document->>'content'
+                    ) WHERE document_id IS NULL
+                """)
+                self.connection.execute("ALTER TABLE search_documents ALTER COLUMN document_id SET NOT NULL")
+                self.connection.execute("ALTER TABLE search_documents ALTER COLUMN chunk SET NOT NULL")
+                self.connection.execute("""
+                    CREATE INDEX IF NOT EXISTS search_documents_document_id ON search_documents (document_id)
+                """)
+                self.connection.execute("""
+                    CREATE INDEX IF NOT EXISTS search_documents_embedding_hnsw
+                    ON search_documents USING hnsw (embedding vector_cosine_ops)
+                """)
         except Exception:
             self.close()
             raise
 
-    def add_document(self, document: dict) -> None:
+    def add_document(self, document: dict, *, chunks: list[Chunk] | None = None) -> None:
         validate_document(document)
-        vector = checked_vector(self.embedder.document(document["content"]))
-        self.connection.execute("""
-            INSERT INTO search_documents (id, document, embedding, model)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (id) DO UPDATE SET
-                document = EXCLUDED.document, embedding = EXCLUDED.embedding, model = EXCLUDED.model
-        """, (document["id"], Jsonb(document), vector, self.embedder.model_name))
+        chunks = self.chunker.split(document["content"], embed=self.embedder.document) if chunks is None else chunks
+        validate_chunks(document["content"], chunks)
+        # Compute before opening the transaction: embedding failures preserve old rows.
+        vectors = [checked_vector(self.embedder.document(chunk.text)) for chunk in chunks]
+        with self.connection.transaction():
+            self.connection.execute("DELETE FROM search_documents WHERE document_id = %s", (document["id"],))
+            with self.connection.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO search_documents (id, document_id, document, chunk, embedding, model)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                """, [
+                    (f"{document['id']}:chunk:{chunk.index}", document["id"], Jsonb(document),
+                     Jsonb(chunk.to_dict()), vector, self.embedder.model_name)
+                    for chunk, vector in zip(chunks, vectors)
+                ])
 
     def remove_document(self, document_id: str) -> bool:
         return self.connection.execute(
-            "DELETE FROM search_documents WHERE id = %s", (document_id,)
+            "DELETE FROM search_documents WHERE document_id = %s", (document_id,)
         ).rowcount > 0
 
-    def search(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT) -> list[dict]:
+    def search(self, query: str, limit: int = DEFAULT_SEARCH_LIMIT, *, include_chunks=False) -> list[dict]:
         validate_search(query, limit)
         if not query.strip() or limit == 0:
             return []
         vector = checked_vector(self.embedder.query(query))
-        rows = self.connection.execute("""
-            SELECT document, 1 - (embedding <=> %s) AS score
-            FROM search_documents WHERE model = %s
-            ORDER BY embedding <=> %s LIMIT %s
-        """, (vector, self.embedder.model_name, vector, limit)).fetchall()
-        return [dict(document, score=float(score)) for document, score in rows]
+        requested = max(limit * 4, 16)
+        exact = False
+        with self.connection.transaction():
+            while True:
+                self.connection.execute(
+                    "SELECT set_config('hnsw.ef_search', %s, true)", (str(min(max(requested, 40), 1000)),)
+                )
+                order = "(embedding <=> %s) + 0" if exact else "embedding <=> %s"
+                rows = self.connection.execute(f"""
+                    SELECT document, chunk, 1 - (embedding <=> %s) AS score
+                    FROM search_documents WHERE model = %s
+                    ORDER BY {order} LIMIT %s
+                """, (vector, self.embedder.model_name, vector, requested)).fetchall()
+                hits = [chunk_hit(document, chunk, score) for document, chunk, score in rows]
+                results = collapse_hits(hits, limit, include_chunks=include_chunks)
+                if len(results) >= limit:
+                    return results
+                if len(rows) < requested:
+                    if exact:
+                        return results
+                    available = self.connection.execute(
+                        "SELECT count(DISTINCT document_id) FROM search_documents WHERE model = %s",
+                        (self.embedder.model_name,),
+                    ).fetchone()[0]
+                    if len(results) >= available:
+                        return results
+                    # HNSW can run out of candidates after model filtering or
+                    # message deduplication. An exact fallback fills the limit.
+                    exact = True
+                else:
+                    requested *= 2
 
     def close(self) -> None:
         self.connection.close()

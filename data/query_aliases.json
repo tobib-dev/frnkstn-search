@@ -1,0 +1,10 @@
+{
+  "dm": "direct message",
+  "dms": "direct messages",
+  "pgvector": "postgresql vector similarity",
+  "rrf": "reciprocal rank fusion",
+  "bm25": "keyword search ranking",
+  "auth": "authentication",
+  "login": "sign in",
+  "mq": "rabbitmq"
+}
