@@ -10,7 +10,7 @@ from lib.evaluation import EvaluationCase, evaluate_results, ranking_metrics, re
 from lib.search_utils import (
     BatchSearchOptions,
     DEFAULT_EVAL_PATH,
-    EvaluationOptions,
+    EvaluationOptions, EvaluationMethod,
     RerankMethod,
     SearchOptions,
 )
@@ -21,14 +21,26 @@ class EvaluationTests(unittest.TestCase):
         metrics = ranking_metrics(['x', 'b', 'a'], {'a': 3, 'b': 1}, 3)
         self.assertAlmostEqual(metrics['precision@3'], 2/3)
         self.assertEqual(metrics['recall@3'], 1)
+        self.assertAlmostEqual(metrics['f1@3'], 0.8)
         self.assertEqual(metrics['mrr@3'], 1/2)
         self.assertAlmostEqual(metrics['ap@3'], (1/2 + 2/3)/2)
         self.assertAlmostEqual(metrics['ndcg@3'], (1/log2(3) + 7/log2(4))/(7 + 1/log2(3)))
+
+    def test_f1_is_averaged_per_query_and_not_recomputed_from_macro_metrics(self):
+        cases = [EvaluationCase('q1', 'one', {'a': 1}),
+                 EvaluationCase('q2', 'two', {'a': 1, 'b': 1, 'c': 1, 'd': 1})]
+        responses = [{'query': 'one', 'results': [{'id': 'a'}, {'id': 'x'}]},
+                     {'query': 'two', 'results': [{'id': 'a'}, {'id': 'b'}]}]
+        result = evaluate_results(cases, responses, cutoffs=(2,))
+        self.assertAlmostEqual(result['metrics']['f1@2'], 2/3)
+        p, r = result['metrics']['precision@2'], result['metrics']['recall@2']
+        self.assertNotAlmostEqual(result['metrics']['f1@2'], 2*p*r/(p+r))
 
     def test_duplicate_hits_receive_no_extra_credit_or_rank_compression(self):
         metrics = ranking_metrics(['a', 'a', 'b'], {'a': 3, 'b': 1}, 3)
         self.assertEqual(metrics['precision@3'], 2/3)
         self.assertEqual(metrics['recall@3'], 1)
+        self.assertAlmostEqual(metrics['f1@3'], 0.8)
         self.assertAlmostEqual(metrics['ap@3'], (1 + 2/3)/2)
         self.assertLess(metrics['ndcg@3'], 1)
         short = ranking_metrics(['a'], {'a': 3, 'b': 1}, 5)
@@ -68,7 +80,7 @@ class EvaluationTests(unittest.TestCase):
             {'query': {'original': 'query', 'enhancement': {'status': 'disabled'}},
              'duration_ms': 20, 'results': [{'id': 'a'}]},
         ]}
-        options = EvaluationOptions(search=SearchOptions(enhancement=None, rerank=RerankMethod.CROSS_ENCODER), cutoffs=(1, 3))
+        options = EvaluationOptions(method=EvaluationMethod.JUDGMENTS, search=SearchOptions(enhancement=None, rerank=RerankMethod.CROSS_ENCODER), cutoffs=(1, 3))
         result = run_evaluation(index, [EvaluationCase('q', 'query', {'a': 3})], options)
         index.search_batch.assert_called_once_with(['query'], BatchSearchOptions(
             search=SearchOptions(limit=3, enhancement=None, rerank=RerankMethod.CROSS_ENCODER, explain=True),

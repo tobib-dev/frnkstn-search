@@ -393,39 +393,41 @@ API or answer generation.
 
 ## Result evaluation
 
-`data/eval/queries.jsonl` supplies 12 development queries with graded judgments
-against the synthetic message corpus. Each line contains `id`, `query`, and a
-`relevance` mapping from original scoped message IDs to grades: 3 highly relevant,
-2 relevant, 1 marginal, and 0 irrelevant. Unjudged results receive no relevance
-credit. Add your own labeled queries to evaluate actual messages; this small
-synthetic set is a development check rather than a production quality benchmark.
+Evaluation defaults to OpenRouter free-model relevance grading. The judge receives
+the original query and message text with opaque IDs, without retrieval scores,
+ranks, or routing metadata. It grades every message in the supplied corpus plus
+any additional retrieved messages: 0 irrelevant, 1 marginal, 2 relevant, 3 highly
+relevant. Recall and F1 apply to this explicitly reported pool, rather than the
+entire database. Failed or incomplete judgments stop evaluation.
 
 ```sh
-# Index the synthetic corpus first if it is not present in these indexes.
-uv run --env-file .env python -m lib.corpus data/corpus/messages.jsonl
-# Compare hybrid retrieval with and without reranking:
-uv run --env-file .env python -m lib.evaluation --compare --cutoffs 1 3 5 10
-# Enable OpenRouter enhancement when evaluating that part of the pipeline:
-uv run --env-file .env python -m lib.evaluation --rerank --enhance
-# Evaluate saved batch search JSON without connecting to either index:
-uv run python -m lib.evaluation --results-file /path/to/batch-results.json
+# Evaluate one query with enhancement and cross-encoder reranking:
+uv run --env-file .env python -m lib.evaluation --query db --rerank --enhance
+# Compare retrieval and reranking using the same model judgments:
+uv run --env-file .env python -m lib.evaluation --compare
+# Evaluate saved results using the development labels, without API calls:
+uv run python -m lib.evaluation --judge-method judgments --results-file /path/to/batch-results.json
 ```
 
-Use `--queries` for another labeled dataset and `--output` to save a JSON report.
-Evaluation uses batch search and disables enhancement by default for reproducible
-retrieval comparisons without API calls. `--enhance` enables it and the report
-counts successful, disabled, and unavailable enhancement outcomes.
+Use `--corpus` for the grading pool, `--queries` for a JSONL query dataset, and
+`--output` for a JSON report. Model evaluation accepts rows with `id` and `query`;
+`--judge-method judgments` uses their explicit `relevance` mappings instead.
+The default dataset contains 12 labeled development queries against the synthetic
+corpus. Query enhancement remains disabled unless `--enhance` is supplied.
 
-Reports include per-query and averaged precision, recall, MRR, MAP, and nDCG at
-each cutoff (defaults 1, 3, 5, 10), plus mean/p50/p95 latency and retrieved message
-IDs. Precision divides relevant hits by the requested cutoff, even with fewer
-results. Recall divides by the count of positively judged messages. AP@k sums
-precision at relevant ranks and divides by `min(k, relevant_count)`; MAP averages
-that value over queries. nDCG uses graded gains `2**grade - 1` with log2 rank
-discounts. Duplicate IDs consume their rank positions but receive credit once.
-Queries with no positively judged messages score zero. `--compare` adds metric
-deltas between baseline and reranked runs. Model loading, caches, and batching
-can affect measured latency, especially on the first run.
+Reports contain graded judgments, brief explanations, resolved model names,
+search results and phase timings, separate search/judging durations, and macro
+averages of precision, recall, F1, MRR, MAP, and nDCG at each cutoff (1, 3, 5, 10).
+Any grade above zero counts as relevant for binary metrics. Precision divides by
+the requested cutoff even with fewer results; recall divides by the positive
+judgments in the pool. F1 is `2 * precision * recall / (precision + recall)`
+(or zero when both are zero), calculated per query before averaging. AP@k divides
+summed precision at relevant ranks by `min(k, relevant_count)`; nDCG uses graded
+gains `2**grade - 1` and log2 rank discounts. Duplicate IDs consume rank positions
+but receive credit once. Model-derived grades are estimates, not human ground
+truth, and free routing may resolve to different models between requests.
+Judging runs after search with its own 20-second generation budget per request;
+it does not consume the search request's 45-second allowance.
 
 ## Checks
 

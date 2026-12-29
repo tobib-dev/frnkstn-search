@@ -90,7 +90,7 @@ class QueryTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         config = QueryEnhancementConfig(read_timeout_seconds=0.2)
         processor = QueryProcessor(config=config, api_key='test-key')
-        with patch('lib.query.API_URL', f'http://127.0.0.1:{server.server_port}'):
+        with patch('lib.openrouter.API_URL', f'http://127.0.0.1:{server.server_port}'):
             started = time.perf_counter()
             result = processor.prepare('mesage dm')
             duration = time.perf_counter() - started

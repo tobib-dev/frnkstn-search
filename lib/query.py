@@ -5,21 +5,18 @@ import logging
 import os
 from dataclasses import asdict, dataclass, field
 
-import httpx
 
 from lib.search_utils import (
-    API_URL, MAX_ENHANCEMENT_RESPONSE_BYTES, QUERY_SCHEMA, SYSTEM_PROMPT,
+    QUERY_SCHEMA, SYSTEM_PROMPT,
     EnhancementMethod, QueryEnhancementConfig, tokenize,
 )
 from lib.timing import log_duration
-from lib.phases import remaining_seconds
+from lib.openrouter import OpenRouterClient, OpenRouterError
 
 logger = logging.getLogger(__name__)
 
 
-class QueryEnhancementError(RuntimeError):
-    """A provider or validation failure with a message safe to log."""
-
+QueryEnhancementError = OpenRouterError
 
 @dataclass(frozen=True)
 class QueryPlan:
@@ -67,60 +64,7 @@ class QueryProcessor:
             "reasoning": {"effort": "none", "exclude": True},
             "max_tokens": self.config.max_tokens,
         }
-        remaining = remaining_seconds()
-        def io_budget(seconds):
-            return min(seconds, remaining) if remaining is not None else seconds
-
-        timeout = httpx.Timeout(
-            connect=io_budget(self.config.connect_timeout_seconds),
-            read=io_budget(self.config.read_timeout_seconds),
-            write=io_budget(self.config.write_timeout_seconds),
-            pool=io_budget(self.config.pool_timeout_seconds),
-        )
-        try:
-            # Each phase has its own inactivity budget, not a total deadline.
-            with httpx.Client(timeout=timeout, transport=self.transport) as client:
-                with client.stream(
-                    "POST", API_URL, json=payload,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                ) as response:
-                    response.raise_for_status()
-                    body = bytearray()
-                    for chunk in response.iter_bytes():
-                        remaining_seconds()
-                        if len(body) + len(chunk) > MAX_ENHANCEMENT_RESPONSE_BYTES:
-                            raise QueryEnhancementError("OpenRouter response exceeded the size limit")
-                        body.extend(chunk)
-            envelope = json.loads(body)
-        except httpx.TimeoutException as exc:
-            phase = type(exc).__name__.removesuffix("Timeout").lower()
-            if phase not in ("connect", "read", "write", "pool"):
-                phase = "request"
-            raise QueryEnhancementError(f"OpenRouter {phase} phase timed out") from None
-        except httpx.HTTPStatusError as exc:
-            raise QueryEnhancementError(f"OpenRouter returned HTTP {exc.response.status_code}") from None
-        except httpx.RequestError:
-            raise QueryEnhancementError("OpenRouter request failed") from None
-        except (ValueError, UnicodeError):
-            raise QueryEnhancementError("OpenRouter returned invalid JSON") from None
-        try:
-            if not isinstance(envelope, dict):
-                raise QueryEnhancementError("OpenRouter returned an invalid query response")
-            if "error" in envelope:
-                raise QueryEnhancementError("OpenRouter returned a provider error")
-            choice = envelope["choices"][0]
-            if not isinstance(choice, dict):
-                raise QueryEnhancementError("OpenRouter returned an invalid query response")
-            if choice.get("finish_reason") == "length":
-                raise QueryEnhancementError("OpenRouter query response was truncated")
-            content = choice["message"]["content"]
-            result = json.loads(content)
-            model = envelope["model"]
-            if not isinstance(result, dict) or not isinstance(model, str) or not model.strip():
-                raise QueryEnhancementError("OpenRouter returned an invalid query response")
-            return result, model
-        except (KeyError, IndexError, TypeError, ValueError):
-            raise QueryEnhancementError("OpenRouter returned an invalid query response") from None
+        return OpenRouterClient(config=self.config, api_key=self.api_key, transport=self.transport).request(payload)
 
     def _plan(self, query: str, result: dict, model: str, method: EnhancementMethod) -> QueryPlan:
         if set(result) != set(QUERY_SCHEMA["required"]):
