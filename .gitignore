@@ -9,3 +9,5 @@ pyproject.toml
 
 results/
 output.log
+
+output_generation.log

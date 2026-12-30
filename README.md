@@ -2,7 +2,8 @@
 
 RabbitMQ Stream ingestion with persistent Tantivy BM25 keyword search and
 pgvector semantic search, with hybrid reciprocal rank fusion (RRF). Results
-retain original message content and client lookup metadata.
+retain original message content and client lookup metadata. OpenRouter free models
+generate cited answers and summaries from retrieved messages.
 Python 3.11+, `uv`, and PostgreSQL with pgvector are required.
 
 ## Setup
@@ -390,6 +391,71 @@ A deletion is not retained as a stream tombstone and replay can restore it.
 Search performs no permission filtering; an app-facing retrieval service must
 enforce access using the retained metadata. This setup does not include an HTTP
 API or answer generation.
+
+## Answers, summaries, and citations
+
+```sh
+# Return both an answer and a summary using hybrid retrieval:
+uv run --env-file .env python -m lib.generation "What do we need before indexing?"
+# Answer a question with cross-encoder reranking:
+uv run --env-file .env python -m lib.generation "How should we prepare the staging database?" --method answer --rerank-method cross_encoder
+# Summarize matching messages without query enhancement:
+uv run --env-file .env python -m lib.generation "database" --method summary --enhancement-method none
+```
+
+```python
+from lib.generation import ResultGenerator
+from lib.search import open_search_index
+from lib.search_utils import GenerationMethod, GenerationOptions, SearchMethod, SearchOptions
+
+options = GenerationOptions(
+    method=GenerationMethod.RESULT,  # RESULT, ANSWER, or SUMMARY
+    search=SearchOptions(enhancement=None, rerank="cross_encoder"),
+)
+with open_search_index(SearchMethod.HYBRID) as index:
+    generator = ResultGenerator(index)
+    result = generator.generate("How do we prepare the database?", options)
+    # generator.answer(question, options) selects ANSWER;
+    # generator.summarize(query, options) selects SUMMARY.
+    print(result["answer"])
+    print(result["summary"])
+    print(result["citations"])
+```
+
+`GenerationOptions` selects the task and groups the existing retrieval,
+enhancement, and reranking options. `GenerationConfig` in `search_utils.py`
+controls the free model, source count, context size, and output limits. Defaults
+send up to 8 distinct messages, 4,000 characters per message and 24,000 source
+characters in total. Long messages prefer their matched passage. Context limits
+count source characters rather than model tokens; inspect `generation.context`
+for omitted or truncated messages. The generator sees the original query and
+opaque source IDs with message text; routing metadata stays local. Supply only
+messages the caller is authorized to read; generation uses the existing search
+indexes, which do not implement permission filtering.
+
+Responses retain `results`, query details, and phase timings, and add `answer`,
+`summary`, structured `answer_statements` and `summary_statements`, `citations`,
+and `generation` metadata. Unrequested sections are null. Numbered markers such
+as `[1]` reference the top-level citation's `number`. Each citation contains the
+canonical message ID, supplied excerpt, truncation offsets, and a locally derived
+`client_fetch` RPC method/request for DMs or server-channel messages. Legacy
+records without routing fields have `client_fetch: null`. Statement evidence
+contains exact source quotes and character offsets in the original message.
+The generator validates source membership, quote spans, and required citations;
+these checks establish provenance but do not prove that a model's paraphrase is
+entailed by its evidence. The model is instructed to preserve uncertainty and
+conflicting information and use only the supplied messages.
+
+Empty context skips the API and returns `no_results`. An unsupported question
+returns `insufficient_evidence`; a partly supported result returns `partial`.
+Invalid model output gets at most one repair attempt within the same generation
+deadline (`GenerationConfig.max_attempts`, default 2 total requests). Provider
+failures, persistently invalid quotes or sources, and timeouts raise errors
+instead of producing an uncited answer. Model identity and separate search and
+generation durations are included in successful results. Enhancement and answer
+generation share the configured 20-second LLM allowance. Retrieval, reranking,
+and generation run inside one 45-second end-to-end deadline; generation uses
+the remaining LLM and total allowances, without starting a new search budget.
 
 ## Result evaluation
 
